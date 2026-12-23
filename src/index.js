@@ -198,8 +198,9 @@ async function runProfiles(env, params, deadline) {
     throw new ApiError(502, "The data service could not complete this check. Please try again.");
   }
   const rows = Array.isArray(body.data) ? body.data : Array.isArray(body.rows) ? body.rows : [];
-  const charged = Number(body.charged ?? body.usd_charged ?? NaN);
-  return { rows, chargedUsd: Number.isFinite(charged) ? charged : rows.length * PRICE_PER_PROFILE_USD };
+  // body.charged is a row/credit count, not USD (verified 2026-12-23: two
+  // 1-row runs reported charged=1 each and cost $0.0005 each in Run History).
+  return { rows, chargedUsd: rows.length * PRICE_PER_PROFILE_USD };
 }
 
 // ---------- /api/check ----------
@@ -262,7 +263,23 @@ async function handleCheck(request, env) {
 
     const searchTerm = (official.displayName || "").trim() || handle;
     const searchRun = await runProfiles(env, { searchTerms: searchTerm, maxResults: 20 }, deadline);
-    const { suspects, checkedCount, lowRiskCount } = rankSuspects(official, searchRun.rows);
+    let candidateRows = searchRun.rows;
+    let searchCostUsd = searchRun.chargedUsd;
+    // Display-name search can return only the official account itself
+    // (verified with @0xJustshrimp). Fall back to searching the handle,
+    // which clone handles usually contain.
+    const hasCandidates = candidateRows.some(
+      (r) => String(r.username || "").toLowerCase() !== handle
+    );
+    if (!hasCandidates && searchTerm.toLowerCase() !== handle) {
+      const fallbackRun = await runProfiles(env, { searchTerms: handle, maxResults: 20 }, deadline);
+      searchCostUsd += fallbackRun.chargedUsd;
+      const seen = new Set(candidateRows.map((r) => String(r.username || "").toLowerCase()));
+      candidateRows = candidateRows.concat(
+        fallbackRun.rows.filter((r) => !seen.has(String(r.username || "").toLowerCase()))
+      );
+    }
+    const { suspects, checkedCount, lowRiskCount } = rankSuspects(official, candidateRows);
 
     const result = {
       official: publicProfile(official),
@@ -276,7 +293,7 @@ async function handleCheck(request, env) {
       lowRiskCount,
       cached: false,
       checkedAt: new Date().toISOString(),
-      costEstimateUsd: Number((officialRun.chargedUsd + searchRun.chargedUsd).toFixed(4)),
+      costEstimateUsd: Number((officialRun.chargedUsd + searchCostUsd).toFixed(4)),
     };
     const ttl = Number(env.CACHE_TTL_SECONDS || 86400);
     await cachePut(env, cacheKey, result, ttl);
