@@ -161,7 +161,9 @@ export function scoreCandidate(official, candidate) {
   const oHosts = linkHosts(official);
   const cHosts = linkHosts(candidate);
   if (oHosts.size && cHosts.size) {
-    const shared = [...cHosts].some((h) => oHosts.has(h));
+    // Subdomains of the official domain count as official (jpl.nasa.gov).
+    const rootOf = (h) => h.split(".").slice(-2).join(".");
+    const shared = [...cHosts].some((h) => oHosts.has(h) || [...oHosts].some((o) => rootOf(h) === rootOf(o)));
     if (!shared) {
       score += 8;
       reasons.push(`Links point to ${[...cHosts].join(", ")} instead of the official ${[...oHosts].join(", ")}`);
@@ -206,6 +208,19 @@ export function scoreCandidate(official, candidate) {
   if (candidate.openDms === true) {
     score += 1;
     reasons.push("DMs are open to anyone");
+  }
+
+  // --- Mitigation: verified sibling accounts ---
+  // Official sub-accounts (e.g. @NASAJPL for @NASA) share the official
+  // verification type and carry large followings. Cap them below the
+  // display threshold; a clone cannot obtain Government verification.
+  if (
+    official.verifiedType &&
+    candidate.verifiedType === official.verifiedType &&
+    cFol >= 50_000
+  ) {
+    score = Math.min(score, 24);
+    reasons.push(`Verified as ${candidate.verifiedType} like the official account, with ${fmt(cFol)} followers — likely an official sibling account`);
   }
 
   const rounded = Math.min(100, Math.round(score));
