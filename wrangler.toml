@@ -1,0 +1,19 @@
+name = "clonecheck"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Non-secret configuration only. Secrets (MINDCASE_API_KEY, STATS_TOKEN,
+# ANALYTICS_SALT) are set with `wrangler secret put <NAME>` — never here.
+[vars]
+RATE_LIMIT_PER_HOUR = "5"
+CACHE_TTL_SECONDS = "86400"
+
+# KV is used for the 24h result cache, per-IP rate limiting and analytics
+# events. Create it once, then paste the real id below:
+#   npx wrangler kv namespace create CLONECHECK_KV
+# The Worker also runs without KV (in-memory fallback) for local testing,
+# but cache/rate-limit/analytics then reset on every cold start.
+[[kv_namespaces]]
+binding = "CLONECHECK_KV"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"

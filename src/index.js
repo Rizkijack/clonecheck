@@ -1,0 +1,579 @@
+// CloneCheck — evidence-based X impersonator checker.
+// Cloudflare Worker, no framework. Mindcase API key lives only in Worker
+// secrets (env.MINDCASE_API_KEY) and is never sent to the browser.
+import { normalizeHandle, rankSuspects } from "./score.js";
+
+const MIND_CASE_BASE = "https://api.mindcase.co";
+const PRICE_PER_PROFILE_USD = 0.0005;
+const TOTAL_BUDGET_MS = 50_000;
+
+// In-memory fallback when KV is not bound (local dev / tests). Resets on
+// cold start; production should bind CLONECHECK_KV (see wrangler.toml).
+const memoryCache = new Map();
+const memoryRate = new Map();
+
+const SECURITY_HEADERS = {
+  "Content-Security-Policy":
+    "default-src 'self'; img-src https: data:; style-src 'unsafe-inline'; " +
+    "script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; " +
+    "frame-ancestors 'none'; form-action 'self'",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "X-Frame-Options": "DENY",
+};
+
+function json(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8", ...SECURITY_HEADERS },
+  });
+}
+
+class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function clientIp(request) {
+  return (
+    request.headers.get("cf-connecting-ip") ||
+    (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() ||
+    "unknown"
+  );
+}
+
+// ---------- cache + rate limit (KV when bound, memory otherwise) ----------
+
+async function cacheGet(env, key) {
+  if (env.CLONECHECK_KV) {
+    const raw = await env.CLONECHECK_KV.get(key);
+    return raw ? JSON.parse(raw) : null;
+  }
+  const hit = memoryCache.get(key);
+  if (hit && hit.expiresAt > Date.now()) return hit.value;
+  memoryCache.delete(key);
+  return null;
+}
+
+async function cachePut(env, key, value, ttlSeconds) {
+  if (env.CLONECHECK_KV) {
+    await env.CLONECHECK_KV.put(key, JSON.stringify(value), { expirationTtl: ttlSeconds });
+  } else {
+    memoryCache.set(key, { value, expiresAt: Date.now() + ttlSeconds * 1000 });
+  }
+}
+
+async function rateLimitExceeded(env, ipHash, limit) {
+  const hourBucket = Math.floor(Date.now() / 3_600_000);
+  const key = `rl:${ipHash}:${hourBucket}`;
+  if (env.CLONECHECK_KV) {
+    const count = Number((await env.CLONECHECK_KV.get(key)) || 0);
+    if (count >= limit) return true;
+    await env.CLONECHECK_KV.put(key, String(count + 1), { expirationTtl: 3700 });
+    return false;
+  }
+  const count = memoryRate.get(key) || 0;
+  if (count >= limit) return true;
+  memoryRate.set(key, count + 1);
+  return false;
+}
+
+// ---------- analytics (proof of real users for campaign audit) ----------
+
+async function logEvent(env, request, handle, cached, ipHash) {
+  if (!env.CLONECHECK_KV) return;
+  let referrerHost = "";
+  try {
+    referrerHost = new URL(request.headers.get("referer") || "").hostname;
+  } catch { /* no referrer */ }
+  const event = {
+    ts: new Date().toISOString(),
+    handle,
+    cached,
+    referrerHost,
+    ipHash,
+    ua: (request.headers.get("user-agent") || "").slice(0, 120),
+  };
+  const key = `event:${event.ts}:${crypto.randomUUID()}`;
+  // Analytics must never break a check.
+  try {
+    await env.CLONECHECK_KV.put(key, JSON.stringify(event));
+  } catch { /* ignore */ }
+}
+
+async function handleStats(env, url) {
+  const token = url.searchParams.get("token") || "";
+  if (!env.STATS_TOKEN || token !== env.STATS_TOKEN) {
+    return json({ error: "Not found" }, 404);
+  }
+  if (!env.CLONECHECK_KV) {
+    return json({ totalChecks: 0, uniqueIps: 0, perDay: {}, note: "KV not bound; analytics disabled" });
+  }
+  let totalChecks = 0;
+  const uniqueIps = new Set();
+  const perDay = {};
+  let cursor;
+  do {
+    const page = await env.CLONECHECK_KV.list({ prefix: "event:", cursor, limit: 1000 });
+    for (const entry of page.keys) {
+      const raw = await env.CLONECHECK_KV.get(entry.name);
+      if (!raw) continue;
+      try {
+        const event = JSON.parse(raw);
+        totalChecks++;
+        if (event.ipHash) uniqueIps.add(event.ipHash);
+        const day = String(event.ts || "").slice(0, 10);
+        if (day) perDay[day] = (perDay[day] || 0) + 1;
+      } catch { /* skip malformed event */ }
+    }
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  return json({ totalChecks, uniqueIps: uniqueIps.size, perDay });
+}
+
+// ---------- Mindcase API client ----------
+
+async function mindcaseFetch(env, path, init, deadline) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new ApiError(504, "The check timed out. Please try again.");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.min(remaining, 25_000));
+  try {
+    return await fetch(`${MIND_CASE_BASE}${path}`, { ...init, signal: controller.signal });
+  } catch {
+    throw new ApiError(504, "The data service did not respond in time. Please try again.");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function upstreamError(status) {
+  if (status === 402) return new ApiError(503, "CloneCheck credits are exhausted. Please try again later.");
+  if (status === 429) return new ApiError(429, "The data service is busy. Please wait a minute and try again.");
+  if (status === 401 || status === 403) return new ApiError(503, "CloneCheck is not configured correctly. Please try again later.");
+  return new ApiError(502, "The data service returned an error. Please try again.");
+}
+
+/**
+ * Run twitter/profiles once. Returns { rows, chargedUsd }.
+ * Polls the job results endpoint while the job is still running.
+ */
+async function runProfiles(env, params, deadline) {
+  const headers = {
+    Authorization: `Bearer ${env.MINDCASE_API_KEY}`,
+    "Content-Type": "application/json",
+    "Idempotency-Key": crypto.randomUUID(),
+  };
+  let res = await mindcaseFetch(env, "/v1/data/twitter/profiles/run?wait=true", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ params }),
+  }, deadline);
+  if (!res.ok) throw upstreamError(res.status);
+  let body = await res.json().catch(() => ({}));
+
+  while (["running", "queued", "pending", "processing"].includes(body.status)) {
+    if (!body.job_id || Date.now() > deadline) {
+      throw new ApiError(504, "The check timed out. Please try again.");
+    }
+    await new Promise((r) => setTimeout(r, 2000));
+    res = await mindcaseFetch(env, `/v1/jobs/${encodeURIComponent(body.job_id)}/results`, {
+      headers: { Authorization: `Bearer ${env.MINDCASE_API_KEY}` },
+    }, deadline);
+    if (!res.ok) throw upstreamError(res.status);
+    body = await res.json().catch(() => ({}));
+  }
+
+  if (body.status === "rejected_balance") {
+    throw new ApiError(503, "CloneCheck credits are exhausted. Please try again later.");
+  }
+  if (body.status && body.status !== "completed") {
+    throw new ApiError(502, "The data service could not complete this check. Please try again.");
+  }
+  const rows = Array.isArray(body.data) ? body.data : Array.isArray(body.rows) ? body.rows : [];
+  const charged = Number(body.charged ?? body.usd_charged ?? NaN);
+  return { rows, chargedUsd: Number.isFinite(charged) ? charged : rows.length * PRICE_PER_PROFILE_USD };
+}
+
+// ---------- /api/check ----------
+
+function publicProfile(p) {
+  // Whitelist fields sent to the browser.
+  return {
+    username: p.username,
+    profileUrl: p.profileUrl || `https://x.com/${p.username}`,
+    displayName: p.displayName || "",
+    bio: p.bio || "",
+    website: p.website || "",
+    followers: Number(p.followers || 0),
+    following: Number(p.following || 0),
+    blueVerified: p.blueVerified === true,
+    verifiedType: p.verifiedType || null,
+    accountCreated: p.accountCreated || null,
+    openDms: p.openDms === true,
+    profilePicture: p.profilePicture || "",
+  };
+}
+
+async function handleCheck(request, env) {
+  let payload;
+  try {
+    payload = await request.json();
+  } catch {
+    return json({ error: "Send JSON like {\"handle\": \"@example\"}." }, 400);
+  }
+  const handle = normalizeHandle(payload?.handle);
+  if (!handle) {
+    return json({ error: "Enter a valid X handle (letters, numbers, underscores, max 15 characters) or an x.com profile URL." }, 400);
+  }
+  if (!env.MINDCASE_API_KEY) {
+    return json({ error: "CloneCheck is not configured yet (missing API key secret)." }, 503);
+  }
+
+  const ipHash = await sha256Hex(`${env.ANALYTICS_SALT || "clonecheck"}:${clientIp(request)}`);
+  const limit = Number(env.RATE_LIMIT_PER_HOUR || 5);
+  if (await rateLimitExceeded(env, ipHash, limit)) {
+    return json({ error: `Rate limit reached (${limit} checks per hour). Please try again later.` }, 429);
+  }
+
+  const cacheKey = `cache:${handle}`;
+  const cached = await cacheGet(env, cacheKey);
+  if (cached) {
+    await logEvent(env, request, handle, true, ipHash);
+    return json({ ...cached, cached: true });
+  }
+
+  const deadline = Date.now() + TOTAL_BUDGET_MS;
+  try {
+    const officialRun = await runProfiles(env, { inputs: [handle] }, deadline);
+    const official =
+      officialRun.rows.find((r) => String(r.username || "").toLowerCase() === handle) ||
+      officialRun.rows[0];
+    if (!official) {
+      return json({ error: `No public X account found for @${handle}. Check the spelling and try again.` }, 404);
+    }
+
+    const searchTerm = (official.displayName || "").trim() || handle;
+    const searchRun = await runProfiles(env, { searchTerms: searchTerm, maxResults: 20 }, deadline);
+    const { suspects, checkedCount, lowRiskCount } = rankSuspects(official, searchRun.rows);
+
+    const result = {
+      official: publicProfile(official),
+      suspects: suspects.map((s) => ({
+        profile: publicProfile(s.profile),
+        score: s.score,
+        label: s.label,
+        reasons: s.reasons,
+      })),
+      checkedCount,
+      lowRiskCount,
+      cached: false,
+      checkedAt: new Date().toISOString(),
+      costEstimateUsd: Number((officialRun.chargedUsd + searchRun.chargedUsd).toFixed(4)),
+    };
+    const ttl = Number(env.CACHE_TTL_SECONDS || 86400);
+    await cachePut(env, cacheKey, result, ttl);
+    await logEvent(env, request, handle, false, ipHash);
+    return json(result);
+  } catch (err) {
+    if (err instanceof ApiError) return json({ error: err.message }, err.status);
+    return json({ error: "Something went wrong running this check. Please try again." }, 500);
+  }
+}
+
+// ---------- page ----------
+
+const PAGE = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CloneCheck — Find accounts impersonating you on X</title>
+<meta name="description" content="Enter an X handle. CloneCheck searches for lookalike accounts and scores the evidence: copied name, bio, avatar, links and account age.">
+<style>
+  :root{
+    --paper:#f7f4ec; --ink:#141310; --muted:#5c584e; --rule:#141310;
+    --red:#b30d24; --amber:#8a5a00; --card:#fffdf7;
+    --serif:Georgia,'Times New Roman',serif;
+    --sans:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;
+    --mono:ui-monospace,'SF Mono',Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans);line-height:1.5}
+  main{max-width:880px;margin:0 auto;padding:32px 20px 64px}
+  .casefile{font-family:var(--mono);font-size:12px;letter-spacing:.14em;text-transform:uppercase;
+    border-top:3px solid var(--rule);border-bottom:1px solid var(--rule);padding:8px 0;
+    display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  h1{font-family:var(--serif);font-size:clamp(44px,9vw,76px);line-height:.95;margin:28px 0 10px;font-weight:700}
+  .lede{font-size:19px;max-width:38em;margin:0 0 28px}
+  form{display:flex;gap:0;border:2px solid var(--ink);background:var(--card)}
+  form label{position:absolute;left:-9999px}
+  input[type=text]{flex:1;min-width:0;border:0;background:transparent;padding:16px;
+    font-family:var(--mono);font-size:17px;color:var(--ink)}
+  input[type=text]:focus{outline:3px solid var(--ink);outline-offset:-3px}
+  button{font-family:var(--sans);font-weight:700;cursor:pointer}
+  .check-btn{background:var(--ink);color:var(--paper);border:0;padding:16px 26px;font-size:16px}
+  .check-btn:hover{background:#000}
+  .check-btn:disabled{opacity:.55;cursor:wait}
+  .examples{font-family:var(--mono);font-size:13px;color:var(--muted);margin:10px 0 0}
+  .examples button{background:none;border:0;border-bottom:1px dotted var(--muted);
+    color:var(--ink);font-family:var(--mono);font-size:13px;padding:0}
+  .disclaimer{border-left:3px solid var(--ink);padding:4px 0 4px 14px;margin:28px 0;color:var(--muted);max-width:44em}
+  h2{font-family:var(--serif);font-size:26px;margin:36px 0 12px;border-bottom:1px solid var(--rule);padding-bottom:6px}
+  .method{columns:2;column-gap:36px;margin:0;padding-left:18px}
+  .method li{margin:0 0 8px;break-inside:avoid}
+  @media(max-width:640px){.method{columns:1}}
+  #status{font-family:var(--mono);font-size:14px;margin:24px 0}
+  #status.error{color:var(--red);font-weight:700}
+  .official{display:flex;gap:16px;align-items:flex-start;background:var(--card);
+    border:2px solid var(--ink);padding:18px;margin:8px 0 20px}
+  .official img,.suspect img{width:56px;height:56px;border-radius:50%;border:1px solid var(--ink);object-fit:cover;background:#ddd}
+  .official .name{font-family:var(--serif);font-size:22px;font-weight:700}
+  .handle{font-family:var(--mono);color:var(--muted)}
+  .bio{margin:6px 0 0;max-width:42em}
+  .meta{font-family:var(--mono);font-size:13px;color:var(--muted);margin-top:6px}
+  .summary{font-family:var(--mono);font-size:14px;margin:0 0 14px}
+  .suspect{display:flex;gap:16px;background:var(--card);border:1px solid var(--ink);
+    border-left:6px solid var(--ink);padding:16px;margin:0 0 12px;position:relative}
+  .suspect.high{border-left-color:var(--red)}
+  .suspect.medium{border-left-color:var(--amber)}
+  .suspect .body{flex:1;min-width:0}
+  .suspect .name{font-weight:700}
+  .stamp{font-family:var(--mono);font-weight:700;font-size:12px;letter-spacing:.1em;
+    border:2px solid var(--ink);padding:3px 8px;white-space:nowrap;height:fit-content}
+  .stamp.high{color:var(--red);border-color:var(--red)}
+  .stamp.medium{color:var(--amber);border-color:var(--amber)}
+  .evidence{margin:10px 0 0;padding-left:18px}
+  .evidence li{margin:0 0 4px}
+  .actions{display:flex;gap:10px;flex-wrap:wrap;margin:18px 0}
+  .actions a,.actions button{border:2px solid var(--ink);background:var(--card);color:var(--ink);
+    padding:10px 16px;text-decoration:none;font-weight:700;font-size:14px}
+  .actions a.primary{background:var(--ink);color:var(--paper)}
+  .empty{border:2px solid var(--ink);background:var(--card);padding:20px;font-family:var(--serif);font-size:20px}
+  footer{margin-top:56px;border-top:3px solid var(--rule);padding-top:12px;
+    font-family:var(--mono);font-size:13px;color:var(--muted)}
+  a{color:var(--ink)}
+  :focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+  @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<main>
+  <div class="casefile"><span>Case file — X impersonation check</span><span>Evidence, not verdicts</span></div>
+  <h1>CloneCheck</h1>
+  <p class="lede">Enter an X handle. CloneCheck searches for lookalike accounts and scores the evidence — copied name, bio, avatar, links, and account age — so you can spot impersonators before your followers get scammed.</p>
+
+  <form id="check-form">
+    <label for="handle">X handle to check</label>
+    <input id="handle" type="text" placeholder="@yourhandle or x.com/yourhandle" autocomplete="off" spellcheck="false" required>
+    <button class="check-btn" id="check-btn" type="submit">Check for clones</button>
+  </form>
+  <p class="examples">Try an example:
+    <button type="button" data-example="@NASA">@NASA</button> ·
+    <button type="button" data-example="@0xJustshrimp">@0xJustshrimp</button>
+  </p>
+
+  <p class="disclaimer"><strong>Possible impersonators, evidence-based, not a verdict.</strong>
+  A high score means an account looks like the official one on several signals at once.
+  Fan, parody, and backup accounts can score too — review the evidence before reporting.</p>
+
+  <div id="status" role="status" aria-live="polite"></div>
+  <section id="results" aria-live="polite"></section>
+
+  <h2>How the score works</h2>
+  <ul class="method">
+    <li>Handle similarity, including number/underscore variants (30 pts)</li>
+    <li>Identical or near-identical display name (20 pts)</li>
+    <li>Bio copied word-for-word (15 pts)</li>
+    <li>Exact same profile picture (15 pts)</li>
+    <li>Links pointing to a different website (8 pts)</li>
+    <li>Account created years after the official one (5 pts)</li>
+    <li>Followers under 1% of the official account (4 pts)</li>
+    <li>Missing verification the official account has (2 pts)</li>
+    <li>DMs open to anyone (1 pt)</li>
+    <li>70+ High risk · 45–69 Medium · under 45 Low</li>
+  </ul>
+
+  <footer>Built by <a href="https://x.com/0xJustshrimp">@0xJustshrimp</a> · Powered by Mindcase API · Results cached 24h · Public profile data only</footer>
+</main>
+<script>
+"use strict";
+const form = document.getElementById("check-form");
+const input = document.getElementById("handle");
+const btn = document.getElementById("check-btn");
+const statusEl = document.getElementById("status");
+const resultsEl = document.getElementById("results");
+let lastResult = null;
+
+document.querySelectorAll("[data-example]").forEach((b) => {
+  b.addEventListener("click", () => { input.value = b.dataset.example; input.focus(); });
+});
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+function fmt(n) { return Number(n || 0).toLocaleString("en-US"); }
+function profileLink(profile) {
+  const a = el("a", "handle", "@" + profile.username);
+  a.href = "https://x.com/" + encodeURIComponent(profile.username);
+  a.target = "_blank"; a.rel = "noopener noreferrer";
+  return a;
+}
+function avatar(profile) {
+  const img = document.createElement("img");
+  img.alt = "";
+  img.loading = "lazy";
+  if (/^https:\\/\\//.test(profile.profilePicture || "")) img.src = profile.profilePicture;
+  return img;
+}
+
+function render(data) {
+  lastResult = data;
+  resultsEl.replaceChildren();
+  const official = data.official;
+
+  const card = el("div", "official");
+  card.append(avatar(official));
+  const info = el("div");
+  info.append(el("div", "name", official.displayName || official.username), profileLink(official));
+  if (official.bio) info.append(el("p", "bio", official.bio));
+  const since = official.accountCreated ? " · since " + String(official.accountCreated).slice(0, 4) : "";
+  info.append(el("div", "meta",
+    fmt(official.followers) + " followers" + since +
+    (official.verifiedType || official.blueVerified ? " · verified" : "")));
+  card.append(info);
+  resultsEl.append(el("h2", null, "Official account"), card);
+
+  const high = data.suspects.filter((s) => s.label === "High").length;
+  const medium = data.suspects.filter((s) => s.label === "Medium").length;
+  resultsEl.append(el("p", "summary",
+    "Checked " + data.checkedCount + " lookalike accounts · " + high + " high risk · " +
+    medium + " medium · " + data.lowRiskCount + " low risk (hidden)" +
+    (data.cached ? " · cached result" : "")));
+
+  if (!data.suspects.length) {
+    resultsEl.append(el("div", "empty",
+      "No likely impersonators found for @" + official.username + " in the accounts we checked."));
+  }
+  for (const s of data.suspects) {
+    const box = el("article", "suspect " + s.label.toLowerCase());
+    box.append(avatar(s.profile));
+    const body = el("div", "body");
+    body.append(el("span", "name", (s.profile.displayName || s.profile.username) + " "), profileLink(s.profile));
+    if (s.profile.bio) body.append(el("p", "bio", s.profile.bio));
+    body.append(el("div", "meta", fmt(s.profile.followers) + " followers" +
+      (s.profile.accountCreated ? " · created " + String(s.profile.accountCreated).slice(0, 10) : "")));
+    const list = el("ul", "evidence");
+    for (const reason of s.reasons) list.append(el("li", null, reason));
+    body.append(list);
+    box.append(body, el("span", "stamp " + s.label.toLowerCase(),
+      s.label.toUpperCase() + " RISK · " + s.score + "/100"));
+    resultsEl.append(box);
+  }
+
+  const actions = el("div", "actions");
+  const shareText = data.suspects.length
+    ? "Warning: I found " + data.suspects.length + " possible impersonator account(s) of @" +
+      official.username + " on X (" + high + " high risk). Check yours with CloneCheck: " +
+      location.origin + " @mindcaseapi"
+    : "I checked @" + official.username + " for impersonators on X with CloneCheck — none found. " +
+      "Check yours: " + location.origin + " @mindcaseapi";
+  const share = el("a", "primary", "Share warning on X");
+  share.href = "https://twitter.com/intent/tweet?text=" + encodeURIComponent(shareText);
+  share.target = "_blank"; share.rel = "noopener noreferrer";
+  const report = el("a", null, "Report on X");
+  report.href = "https://help.x.com/en/safety-and-security/report-x-account";
+  report.target = "_blank"; report.rel = "noopener noreferrer";
+  const download = el("button", null, "Download result card (PNG)");
+  download.type = "button";
+  download.addEventListener("click", downloadCard);
+  actions.append(share, report, download);
+  resultsEl.append(actions);
+}
+
+function downloadCard() {
+  if (!lastResult) return;
+  const data = lastResult;
+  const high = data.suspects.filter((s) => s.label === "High").length;
+  const medium = data.suspects.filter((s) => s.label === "Medium").length;
+  const canvas = document.createElement("canvas");
+  canvas.width = 1200; canvas.height = 630;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#f7f4ec"; ctx.fillRect(0, 0, 1200, 630);
+  ctx.strokeStyle = "#141310"; ctx.lineWidth = 6; ctx.strokeRect(24, 24, 1152, 582);
+  ctx.fillStyle = "#141310";
+  ctx.font = "700 34px Georgia, serif";
+  ctx.fillText("CloneCheck — impersonation report", 64, 110);
+  ctx.font = "28px ui-monospace, monospace";
+  ctx.fillText("Official account: @" + data.official.username, 64, 190);
+  ctx.fillText("Lookalikes checked: " + data.checkedCount, 64, 250);
+  ctx.fillStyle = high ? "#b30d24" : "#141310";
+  ctx.font = "700 64px Georgia, serif";
+  ctx.fillText(high + " high risk · " + medium + " medium", 64, 360);
+  ctx.fillStyle = "#141310";
+  ctx.font = "24px ui-monospace, monospace";
+  ctx.fillText("Checked " + String(data.checkedAt).slice(0, 10) + " · Evidence-based, not a verdict", 64, 450);
+  ctx.fillText(location.host, 64, 540);
+  const a = document.createElement("a");
+  a.download = "clonecheck-" + data.official.username + ".png";
+  a.href = canvas.toDataURL("image/png");
+  a.click();
+}
+
+form.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const handle = input.value.trim();
+  if (!handle) return;
+  btn.disabled = true;
+  statusEl.className = "";
+  statusEl.textContent = "Searching X for lookalike accounts… this can take up to a minute.";
+  resultsEl.replaceChildren();
+  try {
+    const res = await fetch("/api/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ handle }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "The check failed. Please try again.");
+    statusEl.textContent = "";
+    render(data);
+  } catch (err) {
+    statusEl.className = "error";
+    statusEl.textContent = err.message || "The check failed. Please try again.";
+  } finally {
+    btn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>`;
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/" && request.method === "GET") {
+      return new Response(PAGE, {
+        headers: { "Content-Type": "text/html; charset=utf-8", ...SECURITY_HEADERS },
+      });
+    }
+    if (url.pathname === "/api/check" && request.method === "POST") {
+      return handleCheck(request, env);
+    }
+    if (url.pathname === "/api/stats" && request.method === "GET") {
+      return handleStats(env, url);
+    }
+    if (url.pathname === "/healthz") return json({ ok: true });
+    return json({ error: "Not found" }, 404);
+  },
+};
