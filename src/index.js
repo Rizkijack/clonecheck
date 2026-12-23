@@ -604,7 +604,7 @@ export default {
     if (url.pathname === "/api/stats" && request.method === "GET") {
       return handleStats(env, url);
     }
-    if (url.pathname === "/og.png" && request.method === "GET") {
+    if (url.pathname === "/og.png" && (request.method === "GET" || request.method === "HEAD")) {
       const bytes = Uint8Array.from(atob(OG_PNG_B64), (c) => c.charCodeAt(0));
       return new Response(bytes, {
         headers: {
