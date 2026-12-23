@@ -2,6 +2,7 @@
 // Cloudflare Worker, no framework. Mindcase API key lives only in Worker
 // secrets (env.MINDCASE_API_KEY) and is never sent to the browser.
 import { normalizeHandle, rankSuspects } from "./score.js";
+import { OG_PNG_B64 } from "./og.js";
 
 const MIND_CASE_BASE = "https://api.mindcase.co";
 const PRICE_PER_PROFILE_USD = 0.0005;
@@ -314,6 +315,18 @@ const PAGE = `<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CloneCheck — Find accounts impersonating you on X</title>
 <meta name="description" content="Enter an X handle. CloneCheck searches for lookalike accounts and scores the evidence: copied name, bio, avatar, links and account age.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23f7f4ec'/%3E%3Ccircle cx='40' cy='24' r='15' fill='none' stroke='%23b30d24' stroke-width='5'/%3E%3Ccircle cx='25' cy='36' r='16' fill='%23f7f4ec' stroke='%23141310' stroke-width='5'/%3E%3Ccircle cx='25' cy='32' r='5.5' fill='%23141310'/%3E%3Cpath d='M15 48a10 8 0 0 1 20 0z' fill='%23141310'/%3E%3C/svg%3E">
+<meta property="og:type" content="website">
+<meta property="og:title" content="CloneCheck — Find accounts impersonating you on X">
+<meta property="og:description" content="Enter an X handle. CloneCheck finds lookalike accounts and scores the evidence: copied name, bio, avatar, links, account age.">
+<meta property="og:url" content="https://clonecheck.0xjustshrimp.workers.dev/">
+<meta property="og:image" content="https://clonecheck.0xjustshrimp.workers.dev/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="CloneCheck — Find accounts impersonating you on X">
+<meta name="twitter:description" content="Someone is probably impersonating you on X right now. Check your handle and share your report.">
+<meta name="twitter:image" content="https://clonecheck.0xjustshrimp.workers.dev/og.png">
 <style>
   :root{
     --paper:#f7f4ec; --ink:#141310; --muted:#5c584e; --rule:#141310;
@@ -328,7 +341,8 @@ const PAGE = `<!DOCTYPE html>
   .casefile{font-family:var(--mono);font-size:12px;letter-spacing:.14em;text-transform:uppercase;
     border-top:3px solid var(--rule);border-bottom:1px solid var(--rule);padding:8px 0;
     display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
-  h1{font-family:var(--serif);font-size:clamp(44px,9vw,76px);line-height:.95;margin:28px 0 10px;font-weight:700}
+  h1{font-family:var(--serif);font-size:clamp(44px,9vw,76px);line-height:.95;margin:28px 0 10px;font-weight:700;display:flex;align-items:center;gap:18px}
+  .logo{width:.95em;height:.95em;flex:none}
   .lede{font-size:19px;max-width:38em;margin:0 0 28px}
   form{display:flex;gap:0;border:2px solid var(--ink);background:var(--card)}
   form label{position:absolute;left:-9999px}
@@ -384,7 +398,7 @@ const PAGE = `<!DOCTYPE html>
 <body>
 <main>
   <div class="casefile"><span>Case file — X impersonation check</span><span>Evidence, not verdicts</span></div>
-  <h1>CloneCheck</h1>
+  <h1><svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><circle cx="40" cy="24" r="15" fill="none" stroke="#b30d24" stroke-width="5"/><circle cx="25" cy="36" r="16" fill="#f7f4ec" stroke="#141310" stroke-width="5"/><circle cx="25" cy="32" r="5.5" fill="#141310"/><path d="M15 48a10 8 0 0 1 20 0z" fill="#141310"/></svg>CloneCheck</h1>
   <p class="lede">Enter an X handle. CloneCheck searches for lookalike accounts and scores the evidence — copied name, bio, avatar, links, and account age — so you can spot impersonators before your followers get scammed.</p>
 
   <form id="check-form">
@@ -589,6 +603,16 @@ export default {
     }
     if (url.pathname === "/api/stats" && request.method === "GET") {
       return handleStats(env, url);
+    }
+    if (url.pathname === "/og.png" && request.method === "GET") {
+      const bytes = Uint8Array.from(atob(OG_PNG_B64), (c) => c.charCodeAt(0));
+      return new Response(bytes, {
+        headers: {
+          "Content-Type": "image/png",
+          "Cache-Control": "public, max-age=86400",
+          ...SECURITY_HEADERS,
+        },
+      });
     }
     if (url.pathname === "/healthz") return json({ ok: true });
     return json({ error: "Not found" }, 404);
