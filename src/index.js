@@ -2,6 +2,7 @@
 // Cloudflare Worker, no framework. Mindcase API key lives only in Worker
 // secrets (env.MINDCASE_API_KEY) and is never sent to the browser.
 import { normalizeHandle, rankSuspects } from "./score.js";
+import { parseTweetUrl, oembedUrlFor, authorFromOembed, compareHandles } from "./tweetlink.js";
 import { OG_PNG_B64 } from "./og.js";
 
 const MIND_CASE_BASE = "https://api.mindcase.co";
@@ -71,9 +72,9 @@ async function cachePut(env, key, value, ttlSeconds) {
   }
 }
 
-async function rateLimitExceeded(env, ipHash, limit) {
+async function rateLimitExceeded(env, ipHash, limit, scope = "") {
   const hourBucket = Math.floor(Date.now() / 3_600_000);
-  const key = `rl:${ipHash}:${hourBucket}`;
+  const key = scope ? `rl:${scope}:${ipHash}:${hourBucket}` : `rl:${ipHash}:${hourBucket}`;
   if (env.CLONECHECK_KV) {
     const count = Number((await env.CLONECHECK_KV.get(key)) || 0);
     if (count >= limit) return true;
@@ -306,6 +307,72 @@ async function handleCheck(request, env) {
   }
 }
 
+// ---------- /api/check-tweet ----------
+// X opens a status URL by ID alone, ignoring the handle in the path, so a
+// link can claim any author. Ask X's public oEmbed endpoint who actually
+// authored the ID and compare. No Mindcase credits are spent here.
+
+async function handleCheckTweet(request, env, fetchFn = fetch) {
+  let payload;
+  try {
+    payload = await request.json();
+  } catch {
+    return json({ error: "Send JSON like {\"url\": \"https://x.com/example/status/1234567890\"}." }, 400);
+  }
+  const parsed = parseTweetUrl(payload?.url);
+  if (!parsed) {
+    return json({ error: "Paste a full X post link like https://x.com/example/status/1234567890 — the handle in the link is what gets checked." }, 400);
+  }
+  const { urlHandle, statusId } = parsed;
+
+  const ipHash = await sha256Hex(`${env.ANALYTICS_SALT || "clonecheck"}:${clientIp(request)}`);
+  const limit = Number(env.TWEET_RATE_LIMIT_PER_HOUR || 30);
+  if (await rateLimitExceeded(env, ipHash, limit, "tweet")) {
+    return json({ error: `Rate limit reached (${limit} link checks per hour). Please try again later.` }, 429);
+  }
+
+  const cacheKey = `tweet:${statusId}`;
+  let author = await cacheGet(env, cacheKey);
+  const cached = Boolean(author);
+  if (!author) {
+    let res;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      res = await fetchFn(oembedUrlFor(statusId), {
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      });
+    } catch {
+      return json({ error: "X did not respond in time. Please try again." }, 504);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (res.status === 429) {
+      return json({ error: "X is rate-limiting link checks right now. Please wait a minute and try again." }, 429);
+    }
+    const body = res.ok ? await res.json().catch(() => null) : null;
+    author = authorFromOembed(body);
+    if (!author) {
+      return json({ error: "X would not confirm an author for that status ID. The post may be deleted, protected, or the ID may not exist — so this link cannot be verified either way." }, 404);
+    }
+    // Author handles can be renamed, so keep this cache short.
+    await cachePut(env, cacheKey, author, 3600);
+  }
+
+  await logEvent(env, request, `tweet:${statusId}`, cached, ipHash);
+  return json({
+    urlHandle,
+    statusId,
+    authorHandle: author.authorHandle,
+    authorName: author.authorName,
+    canonicalUrl: author.canonicalUrl,
+    match: compareHandles(urlHandle, author.authorHandle),
+    cached,
+    checkedAt: new Date().toISOString(),
+  });
+}
+
 // ---------- page ----------
 
 const PAGE = `<!DOCTYPE html>
@@ -388,6 +455,16 @@ const PAGE = `<!DOCTYPE html>
     padding:10px 16px;text-decoration:none;font-weight:700;font-size:14px}
   .actions a.primary{background:var(--ink);color:var(--paper)}
   .empty{border:2px solid var(--ink);background:var(--card);padding:20px;font-family:var(--serif);font-size:20px}
+  #tweet-status{font-family:var(--mono);font-size:14px;margin:24px 0}
+  #tweet-status.error{color:var(--red);font-weight:700}
+  .verdict{border:2px solid var(--ink);background:var(--card);padding:20px;margin:8px 0 20px}
+  .verdict .stamp{display:inline-block;margin-bottom:12px}
+  .verdict.mismatch{border-left:8px solid var(--red)}
+  .verdict.match{border-left:8px solid var(--ink)}
+  .verdict .headline{font-family:var(--serif);font-size:24px;font-weight:700;margin:0 0 8px}
+  .verdict dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:12px 0 0;font-family:var(--mono);font-size:14px}
+  .verdict dt{color:var(--muted)}
+  .verdict dd{margin:0;overflow-wrap:anywhere}
   footer{margin-top:56px;border-top:3px solid var(--rule);padding-top:12px;
     font-family:var(--mono);font-size:13px;color:var(--muted)}
   a{color:var(--ink)}
@@ -417,6 +494,21 @@ const PAGE = `<!DOCTYPE html>
 
   <div id="status" role="status" aria-live="polite"></div>
   <section id="results" aria-live="polite"></section>
+
+  <h2>Check a tweet link</h2>
+  <p class="lede">X opens a post link by its ID alone and ignores the handle in the
+  address — so a link can claim any author. Paste a post link and CloneCheck asks X
+  who actually wrote that ID, then compares it with the handle in your link.</p>
+  <form id="tweet-form">
+    <label for="tweet-url">X post link to check</label>
+    <input id="tweet-url" type="text" placeholder="https://x.com/example/status/1234567890" autocomplete="off" spellcheck="false" required>
+    <button class="check-btn" id="tweet-btn" type="submit">Check link</button>
+  </form>
+  <p class="disclaimer"><strong>Match or mismatch, nothing more.</strong>
+  This only compares the handle in the link with the author of that status ID.
+  It does not say whether a post, account, or link is safe.</p>
+  <div id="tweet-status" role="status" aria-live="polite"></div>
+  <section id="tweet-results" aria-live="polite"></section>
 
   <h2>How the score works</h2>
   <ul class="method">
@@ -586,6 +678,144 @@ form.addEventListener("submit", async (event) => {
     btn.disabled = false;
   }
 });
+
+// ---------- tweet link check ----------
+const tweetForm = document.getElementById("tweet-form");
+const tweetInput = document.getElementById("tweet-url");
+const tweetBtn = document.getElementById("tweet-btn");
+const tweetStatusEl = document.getElementById("tweet-status");
+const tweetResultsEl = document.getElementById("tweet-results");
+let lastTweetResult = null;
+
+function tweetShareUrl(data) {
+  const link = "https://x.com/" + data.urlHandle + "/status/" + data.statusId;
+  return location.origin + location.pathname + "?tweet=" + encodeURIComponent(link);
+}
+
+function renderTweet(data) {
+  lastTweetResult = data;
+  tweetResultsEl.replaceChildren();
+  const box = el("article", "verdict " + (data.match ? "match" : "mismatch"));
+  box.append(el("span", "stamp" + (data.match ? "" : " high"),
+    data.match ? "HANDLE MATCHES" : "HANDLE MISMATCH"));
+  box.append(el("p", "headline", data.match
+    ? "The handle in this link is the author of this post."
+    : "The handle in this link is not the author of this post."));
+  box.append(el("p", null, data.match
+    ? "X confirms @" + data.authorHandle + " wrote status " + data.statusId +
+      ", which is the handle your link claims. That is all this check shows."
+    : "Your link claims @" + data.urlHandle + ", but X confirms status " + data.statusId +
+      " was written by @" + data.authorHandle + ". The link still opens the real post, " +
+      "because X reads the ID and ignores the handle — the handle in the address is decoration."));
+  const facts = document.createElement("dl");
+  const rows = [
+    ["Handle in link", "@" + data.urlHandle],
+    ["Verified author", "@" + data.authorHandle + (data.authorName ? " (" + data.authorName + ")" : "")],
+    ["Status ID", data.statusId],
+    ["Checked", String(data.checkedAt).slice(0, 10) + (data.cached ? " · cached author lookup" : "")],
+  ];
+  for (const row of rows) {
+    facts.append(el("dt", null, row[0]), el("dd", null, row[1]));
+  }
+  box.append(facts);
+  tweetResultsEl.append(box);
+
+  const actions = el("div", "actions");
+  const shareText = data.match
+    ? "Link check: the handle in this X post link matches its verified author @" +
+      data.authorHandle + ". Check a link yourself with CloneCheck: " + tweetShareUrl(data)
+    : "Warning: this X post link claims @" + data.urlHandle + ", but the post was actually " +
+      "written by @" + data.authorHandle + ". X ignores the handle in the address. " +
+      "Check a link yourself with CloneCheck: " + tweetShareUrl(data);
+  const share = el("a", "primary", "Share result on X");
+  share.href = "https://twitter.com/intent/tweet?text=" + encodeURIComponent(shareText);
+  share.target = "_blank"; share.rel = "noopener noreferrer";
+  const copy = el("button", null, "Copy result link");
+  copy.type = "button";
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(tweetShareUrl(data));
+      copy.textContent = "Result link copied";
+    } catch {
+      copy.textContent = tweetShareUrl(data);
+    }
+  });
+  const download = el("button", null, "Download result card (PNG)");
+  download.type = "button";
+  download.addEventListener("click", downloadTweetCard);
+  const original = el("a", null, "Open the real post");
+  original.href = data.canonicalUrl;
+  original.target = "_blank"; original.rel = "noopener noreferrer";
+  actions.append(share, copy, download, original);
+  tweetResultsEl.append(actions);
+}
+
+function downloadTweetCard() {
+  if (!lastTweetResult) return;
+  const data = lastTweetResult;
+  const canvas = document.createElement("canvas");
+  canvas.width = 1200; canvas.height = 630;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#f7f4ec"; ctx.fillRect(0, 0, 1200, 630);
+  ctx.strokeStyle = "#141310"; ctx.lineWidth = 6; ctx.strokeRect(24, 24, 1152, 582);
+  ctx.fillStyle = "#141310";
+  ctx.font = "700 34px Georgia, serif";
+  ctx.fillText("CloneCheck — tweet link check", 64, 110);
+  ctx.fillStyle = data.match ? "#141310" : "#b30d24";
+  ctx.font = "700 64px Georgia, serif";
+  ctx.fillText(data.match ? "Handle matches" : "Handle mismatch", 64, 220);
+  ctx.fillStyle = "#141310";
+  ctx.font = "28px ui-monospace, monospace";
+  ctx.fillText("Handle in link:  @" + data.urlHandle, 64, 310);
+  ctx.fillText("Verified author: @" + data.authorHandle, 64, 365);
+  ctx.fillText("Status ID: " + data.statusId, 64, 420);
+  ctx.font = "24px ui-monospace, monospace";
+  ctx.fillText("Checked " + String(data.checkedAt).slice(0, 10) + " · Match check only, not a safety verdict", 64, 500);
+  ctx.fillText(location.host, 64, 555);
+  const a = document.createElement("a");
+  a.download = "clonecheck-tweet-" + data.statusId + ".png";
+  a.href = canvas.toDataURL("image/png");
+  a.click();
+}
+
+async function runTweetCheck(link) {
+  tweetBtn.disabled = true;
+  tweetStatusEl.className = "";
+  tweetStatusEl.textContent = "Asking X who wrote that status ID…";
+  tweetResultsEl.replaceChildren();
+  try {
+    const res = await fetch("/api/check-tweet", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: link }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "The link check failed. Please try again.");
+    tweetStatusEl.textContent = "";
+    renderTweet(data);
+  } catch (err) {
+    tweetStatusEl.className = "error";
+    tweetStatusEl.textContent = err.message || "The link check failed. Please try again.";
+  } finally {
+    tweetBtn.disabled = false;
+  }
+}
+
+tweetForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const link = tweetInput.value.trim();
+  if (!link) return;
+  history.replaceState(null, "", "?tweet=" + encodeURIComponent(link));
+  runTweetCheck(link);
+});
+
+// A shared result link (?tweet=<post link>) re-runs the check on open, so
+// whoever opens it sees the same verdict card.
+const sharedTweet = new URLSearchParams(location.search).get("tweet");
+if (sharedTweet) {
+  tweetInput.value = sharedTweet;
+  runTweetCheck(sharedTweet);
+}
 </script>
 </body>
 </html>`;
@@ -600,6 +830,9 @@ export default {
     }
     if (url.pathname === "/api/check" && request.method === "POST") {
       return handleCheck(request, env);
+    }
+    if (url.pathname === "/api/check-tweet" && request.method === "POST") {
+      return handleCheckTweet(request, env);
     }
     if (url.pathname === "/api/stats" && request.method === "GET") {
       return handleStats(env, url);

@@ -23,6 +23,18 @@ Built for the Mindcase "Break the Feed" campaign by
    SHA-256-hashed IP, short user-agent) to KV — proof of real users.
    `GET /api/stats?token=...` returns totals when `STATS_TOKEN` matches.
 
+### Tweet link check
+
+X opens a post URL by its numeric ID and ignores the handle in the path, so
+`x.com/<anyone>/status/<id>` opens the real post even when `<anyone>` is not
+the author. `POST /api/check-tweet { "url": "https://x.com/example/status/123" }`
+asks X's public oEmbed endpoint who authored that ID (handle-free lookup, no
+API key, no Mindcase credits) and reports whether the handle in the link
+matches the verified author — match or mismatch only, never a broader safety
+claim. Author lookups are cached 1h per status ID; rate limit 30/hour/IP.
+Results are shareable: the page re-runs the check from a `?tweet=<post link>`
+URL, and the result card can be shared on X or downloaded as a PNG.
+
 ## Cost
 
 Mindcase charges **$0.0005 per profile**. One uncached check fetches
