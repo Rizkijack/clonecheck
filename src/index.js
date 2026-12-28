@@ -17,7 +17,7 @@ const memoryRate = new Map();
 const SECURITY_HEADERS = {
   "Content-Security-Policy":
     "default-src 'self'; img-src https: data:; style-src 'unsafe-inline'; " +
-    "script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; " +
+    "script-src 'unsafe-inline' https://api.mindcase.co; connect-src 'self' https://api.mindcase.co; base-uri 'none'; " +
     "frame-ancestors 'none'; form-action 'self'",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "strict-origin-when-cross-origin",
@@ -524,7 +524,7 @@ const PAGE = `<!DOCTYPE html>
     <li>70+ High risk · 45–69 Medium · under 45 Low</li>
   </ul>
 
-  <footer>Built by <a href="https://x.com/0xJustshrimp">@0xJustshrimp</a> · Powered by Mindcase API · Results cached 24h · Public profile data only</footer>
+  <footer>Built by <a href="https://x.com/0xJustshrimp">@0xJustshrimp</a> · Powered by Mindcase API · Results cached 24h · Public profile data only · Usage counted by Mindcase badge (scrambled IP)</footer>
 </main>
 <script>
 "use strict";
@@ -657,6 +657,7 @@ form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const handle = input.value.trim();
   if (!handle) return;
+  window.mindcase?.start();
   btn.disabled = true;
   statusEl.className = "";
   statusEl.textContent = "Searching X for lookalike accounts… this can take up to a minute.";
@@ -671,6 +672,7 @@ form.addEventListener("submit", async (event) => {
     if (!res.ok) throw new Error(data.error || "The check failed. Please try again.");
     statusEl.textContent = "";
     render(data);
+    window.mindcase?.finish();
   } catch (err) {
     statusEl.className = "error";
     statusEl.textContent = err.message || "The check failed. Please try again.";
@@ -779,6 +781,7 @@ function downloadTweetCard() {
 }
 
 async function runTweetCheck(link) {
+  window.mindcase?.start();
   tweetBtn.disabled = true;
   tweetStatusEl.className = "";
   tweetStatusEl.textContent = "Asking X who wrote that status ID…";
@@ -793,6 +796,7 @@ async function runTweetCheck(link) {
     if (!res.ok) throw new Error(data.error || "The link check failed. Please try again.");
     tweetStatusEl.textContent = "";
     renderTweet(data);
+    window.mindcase?.finish();
   } catch (err) {
     tweetStatusEl.className = "error";
     tweetStatusEl.textContent = err.message || "The link check failed. Please try again.";
@@ -817,6 +821,7 @@ if (sharedTweet) {
   runTweetCheck(sharedTweet);
 }
 </script>
+<script src="https://api.mindcase.co/badge.js" data-key="00036d9e23f24bef9e7b4434efb31fe3" defer></script>
 </body>
 </html>`;
 
