@@ -7,7 +7,7 @@ import { OG_PNG_B64 } from "./og.js";
 
 const MIND_CASE_BASE = "https://api.mindcase.co";
 const PRICE_PER_PROFILE_USD = 0.0005;
-const TOTAL_BUDGET_MS = 50_000;
+const TOTAL_BUDGET_MS = 75_000;
 
 // In-memory fallback when KV is not bound (local dev / tests). Resets on
 // cold start; production should bind CLONECHECK_KV (see wrangler.toml).
@@ -147,7 +147,7 @@ async function mindcaseFetch(env, path, init, deadline) {
   const remaining = deadline - Date.now();
   if (remaining <= 0) throw new ApiError(504, "The check timed out. Please try again.");
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.min(remaining, 25_000));
+  const timer = setTimeout(() => controller.abort(), Math.min(remaining, 40_000));
   try {
     return await fetch(`${MIND_CASE_BASE}${path}`, { ...init, signal: controller.signal });
   } catch {
