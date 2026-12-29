@@ -17,7 +17,8 @@ const memoryRate = new Map();
 const SECURITY_HEADERS = {
   "Content-Security-Policy":
     "default-src 'self'; img-src https: data:; style-src 'unsafe-inline'; " +
-    "script-src 'unsafe-inline' https://api.mindcase.co; connect-src 'self' https://api.mindcase.co; base-uri 'none'; " +
+    "script-src 'unsafe-inline' https://api.mindcase.co; connect-src 'self' https://api.mindcase.co; " +
+    "frame-src https://api.mindcase.co; base-uri 'none'; " +
     "frame-ancestors 'none'; form-action 'self'",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "strict-origin-when-cross-origin",
